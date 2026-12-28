@@ -38,6 +38,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
+	"github.com/misakano7545/workbuddy2api-panel/internal/storage"
 	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
@@ -115,6 +116,9 @@ type Config struct {
 	// ErrorAckFile 错误汇总「确认」状态文件（服务端持久化，跨浏览器一致）。
 	// 空 = 仅内存（进程重启后确认状态丢失）。
 	ErrorAckFile string
+	// CheckinHistoryFile persists merged check-in dates and the last successful
+	// activity snapshot per account. Empty = memory only.
+	CheckinHistoryFile string
 	// Balance 余额趋势采样记录器（nil = 该视图返回 501）
 	Balance *balance.Recorder
 	// ModelFallback 模型降级路由表（读 live 快照，支持热更）。nil = 未配置。
@@ -145,11 +149,13 @@ type Panel struct {
 	//     面板读状态也不会读到半更新的结果。
 	//   - reloadMissing 是「连续几轮扫描都没见到」的缺席计数：删除要连续
 	//     reloadDeleteConfirm 次确认，避免半写文件/临时移走把账号踢掉。
-	//   - reloadFingerprint 是上次成功重载后的目录内容指纹，轮询据此跳过无变化的轮次。
+	//   - reloadFingerprint 是上次成功重载后的目录内容指纹，与 reloadDirSignature
+	//     一起缓存，轮询据此跳过无变化的轮次。
 	reloadMu            sync.Mutex
 	reloadInterval      time.Duration
 	reloadDeleteConfirm int
 	reloadMissing       map[string]int
+	reloadDirSignature  string
 	reloadFingerprint   string
 	reloadLastAt        time.Time
 	reloadLast          ReloadResult
@@ -219,6 +225,10 @@ type Panel struct {
 	campaignCode   campaignCodeEntry
 	// taskLive 实时任务快照与「同一时刻只跑一轮」的闸门（tasklive.go）。
 	taskLive liveCache
+	// checkinStatus 每日签到状态与历史快照（checkin_status.go）。
+	checkinStatus checkinStatusCache
+	// checkinHist merged check-in dates/snapshot persistence (checkin_history.go).
+	checkinHist *checkinHistoryStore
 }
 
 // SetGrowthConcurrency 设置排程轮次的账号间并发（1-4；<=0 视为默认 1）。面板保存配置时热改。
@@ -305,13 +315,14 @@ func New(cfg Config) *Panel {
 		cfg.RedisMode = "noop"
 	}
 	p := &Panel{
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
-		started:  time.Now(),
-		logs:     NewRing(500),
-		logins:   map[string]loginSession{},
-		errAcks:  NewErrorAckStore(cfg.ErrorAckFile),
-		errCache: map[string]*errSummaryCache{},
+		cfg:         cfg,
+		mux:         http.NewServeMux(),
+		started:     time.Now(),
+		logs:        NewRing(500),
+		logins:      map[string]loginSession{},
+		errAcks:     NewErrorAckStore(cfg.ErrorAckFile),
+		errCache:    map[string]*errSummaryCache{},
+		checkinHist: newCheckinHistoryStore(cfg.CheckinHistoryFile),
 		// 热重载（issue #199）：默认 2 次连续缺席才删；间隔由 main 按 config 注入。
 		reloadDeleteConfirm: 2,
 		reloadMissing:       map[string]int{},
@@ -326,6 +337,8 @@ func (p *Panel) Logs() *Ring { return p.logs }
 func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
+	p.mux.HandleFunc("GET /panel/i18n-en.js", p.i18nEnScript)
+	p.mux.HandleFunc("GET /panel/i18n.js", p.i18nScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.overview)
 	// 账号目录热重载（issue #199）：脚本/编排服务的确定性入口；后台轮询走同一实现。
@@ -385,6 +398,9 @@ func (p *Panel) routes() {
 	// 账号分组标签（issue #159）：纯管理维度，落 state.json，供面板按组筛选与组内批量。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/group", p.accountGroup)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remark", p.accountRemark)
+	// 账号调用优先级（-1..5，大 = 先调用）：持久化在 state.json，并参与选号收窄。
+	p.mux.HandleFunc("POST /panel/api/accounts/priority", p.accountPriorityMany)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/priority", p.accountPriority)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.accountCheckin)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.accountBalance)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.accountRemove)
@@ -416,6 +432,7 @@ func (p *Panel) routes() {
 	// 与 tasks/jobs（后台作业结果）、tasks/scan_all（手动扫描）互补：那两个都要
 	// 有人先动一下，这里不需要。
 	p.mux.HandleFunc("GET /panel/api/tasks/live", p.tasksLive)
+	p.mux.HandleFunc("GET /panel/api/tasks/checkin", p.tasksCheckinStatus)
 	p.mux.HandleFunc("GET /panel/api/usage", p.usage)
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.usageSave)
 	// 对话级积分归集：一次对话花了多少（只读，扫请求归档，受归档保留期限制）。
@@ -445,9 +462,11 @@ func (p *Panel) routes() {
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。
 var publicPanelPaths = map[string]struct{}{
-	"/panel/":         {},
-	"/panel/theme.js": {},
-	"/panel/app.js":   {},
+	"/panel/":           {},
+	"/panel/theme.js":   {},
+	"/panel/i18n-en.js": {},
+	"/panel/i18n.js":    {},
+	"/panel/app.js":     {},
 }
 
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API
@@ -1542,6 +1561,63 @@ func (p *Panel) accountRemark(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": remark})
 }
 
+// accountPriority 设置账号调用优先级（body: {"priority": -1..5}，大 = 先调用）。
+// 越界值直接 400（不做静默截断：前端传错要能发现）；落 state.json。
+func (p *Panel) accountPriority(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var req struct {
+		Priority *int `json:"priority"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Priority == nil {
+		writeErr(w, http.StatusBadRequest, "priority is required")
+		return
+	}
+	if *req.Priority < pool.MinCallPriority || *req.Priority > pool.MaxCallPriority {
+		writeErr(w, http.StatusBadRequest, "priority must be between -1 and 5")
+		return
+	}
+	if !p.cfg.Pool.SetCallPriority(uid, *req.Priority) {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	priority := 0
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		priority = st.CallPriority
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "priority": priority})
+}
+
+// accountPriorityMany 批量设置调用优先级（body: {"uids":[...],"priority": -1..5}）。
+// 一次调用处理勾选账号；不存在的 uid 跳过并回 updated 实际命中数。
+func (p *Panel) accountPriorityMany(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UIDs     []string `json:"uids"`
+		Priority *int     `json:"priority"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Priority == nil {
+		writeErr(w, http.StatusBadRequest, "priority is required")
+		return
+	}
+	if len(req.UIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "uids is required")
+		return
+	}
+	if *req.Priority < pool.MinCallPriority || *req.Priority > pool.MaxCallPriority {
+		writeErr(w, http.StatusBadRequest, "priority must be between -1 and 5")
+		return
+	}
+	updated := p.cfg.Pool.SetCallPriorityMany(req.UIDs, *req.Priority)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "priority": *req.Priority, "updated": updated})
+}
+
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
 // 与 scheduler.RunCheckinNow 的单号语义一致。国际版（global）2026-12-16 起活动已开放
 // （每日 25 积分 + 3/7/14 天累计里程碑），不再按 realm 跳过。
@@ -1582,6 +1658,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		if receipt.State == upstream.CheckinChecked || receipt.State == upstream.CheckinAlready {
 			p.cfg.Pool.NoteCheckinDone(uid)
 			checkinDone = true
+			p.invalidateCheckinStatus()
 		}
 		// 积分只取上游这次真实发放的数：already 没发、失败没发，都不能给数字。
 		if receipt.State == upstream.CheckinChecked && receipt.CreditKnown {
@@ -1683,7 +1760,7 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	fileMsg := ""
 	if a.FilePath != "" {
-		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
+		if err := storage.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
 			fileMsg = err.Error()
 		}
 	}
@@ -1728,6 +1805,7 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer p.finishBatch()
 		p.cfg.Scheduler.RunCheckinNow()
+		p.invalidateCheckinStatus()
 	}()
 	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})

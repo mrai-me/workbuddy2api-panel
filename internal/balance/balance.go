@@ -21,13 +21,11 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
+	"github.com/misakano7545/workbuddy2api-panel/internal/storage"
 )
 
 const (
@@ -46,6 +44,9 @@ const (
 
 	// maxPoints 点数硬上限（所有账号合计）。超过时立即折叠，避免异常把文件撑爆。
 	maxPoints = 200_000
+
+	// rollupEvery 后台粒度折叠的最小间隔。
+	rollupEvery = time.Hour
 
 	// dayLayout 日粒度键的格式（本地时区，与用户直觉一致）。
 	dayLayout = "2006-01-02"
@@ -83,10 +84,11 @@ type file struct {
 
 // Recorder 并发安全的余额采样记录器。
 type Recorder struct {
-	mu     sync.Mutex
-	path   string
-	points []Point // 按 TS 升序维护（Add 时追加，采样本身即时间递增）
-	dirty  bool
+	mu         sync.Mutex
+	path       string
+	points     []Point // 按 TS 升序维护（Add 时追加，采样本身即时间递增）
+	dirty      bool
+	lastRollup time.Time
 	// flushMu 串行化落盘（快照→写盘→rename 整段）：后台 ticker 与面板 Save() 可并发进
 	// flush，没有它时旧快照会盖掉新快照。锁序：先 flushMu 后 mu。
 	flushMu sync.Mutex
@@ -197,8 +199,25 @@ func (r *Recorder) Rollup(now time.Time) {
 	r.rollupLocked(now)
 }
 
+func (r *Recorder) maybeRollup(now time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if !r.lastRollup.IsZero() && now.Sub(r.lastRollup) < rollupEvery {
+		r.mu.Unlock()
+		return
+	}
+	r.lastRollup = now
+	r.mu.Unlock()
+	r.Rollup(now)
+}
+
 func (r *Recorder) rollupLocked(now time.Time) {
 	cutoff := now.Add(-detailedKeep).Unix()
+	if len(r.points) == 0 || r.points[0].TS >= cutoff {
+		return
+	}
 
 	// 待折叠：超出 detailedKeep 的原始点，按 (uid, 日) 分组取当日最后一个水位，
 	// 同时把当日全部原始点按相邻差值累加出消耗/到账（折叠后没有相邻对了，
@@ -295,7 +314,7 @@ func (r *Recorder) pruneDaysLocked(now time.Time) {
 
 func (r *Recorder) load() error {
 	// safefile.Read：正文坏（掉电留全 0/被截断）时回退 .bak，不把唯一历史当成空。
-	raw, err := safefile.Read(r.path, nil)
+	raw, err := storage.ReadSafe(r.path, nil)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil // 首次启动：空历史
@@ -350,10 +369,7 @@ func (r *Recorder) flush(force bool) {
 
 	raw, err := json.Marshal(snap)
 	if err == nil {
-		err = os.MkdirAll(filepath.Dir(r.path), 0o755)
-	}
-	if err == nil {
-		err = safefile.WriteKeep(r.path, raw, 0o600)
+		err = storage.WriteKeep(r.path, raw, 0o600)
 	}
 	if err != nil {
 		// 写失败恢复 dirty：否则要等下一条采样才再试，期间崩溃即丢。
@@ -384,7 +400,7 @@ func (r *Recorder) Start() {
 				r.flush(true)
 				return
 			case <-t.C:
-				r.Rollup(time.Now()) // 顺带做粒度折叠（含超期裁剪）
+				r.maybeRollup(time.Now()) // 顺带做粒度折叠（含超期裁剪）
 				r.flush(false)
 			}
 		}

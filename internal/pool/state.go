@@ -211,6 +211,66 @@ func (p *Pool) SetGroup(uid, group string) bool {
 	return true
 }
 
+// 账号调用优先级范围：-1..5，默认 0，越大越先被调用。
+const (
+	MinCallPriority = -1
+	MaxCallPriority = 5
+)
+
+// clampCallPriority 把优先级夹到合法范围（state.json 手改/旧数据兜底）。
+func clampCallPriority(v int) int {
+	if v < MinCallPriority {
+		return MinCallPriority
+	}
+	if v > MaxCallPriority {
+		return MaxCallPriority
+	}
+	return v
+}
+
+// SetCallPriority 设置账号调用优先级（-1..5，越大越先被调用；越界夹到边界）。
+// 落 state.json，跨浏览器保留；返回 false 表示账号不存在。
+func (p *Pool) SetCallPriority(uid string, priority int) bool {
+	priority = clampCallPriority(priority)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return false
+	}
+	if e.callPriority == priority {
+		return true
+	}
+	e.callPriority = priority
+	p.dirty.Store(true)
+	return true
+}
+
+// SetCallPriorityMany 批量设置调用优先级（同 SetCallPriority），一次持锁、一次置 dirty；
+// 返回实际命中的账号数（未知 uid 跳过）。用于面板勾选多个账号后统一设置。
+func (p *Pool) SetCallPriorityMany(uids []string, priority int) int {
+	priority = clampCallPriority(priority)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	matched := 0
+	changed := false
+	for _, uid := range uids {
+		e, ok := p.byUID[uid]
+		if !ok {
+			continue
+		}
+		matched++
+		if e.callPriority != priority {
+			e.callPriority = priority
+			changed = true
+		}
+	}
+	if changed {
+		p.dirty.Store(true)
+	}
+	return matched
+}
+
 // SetRemark 设置账号备注（空串 = 清除，幂等）。与 SetGroup 同形：纯管理维度，
 // 不参与选号 / 计费 / 鉴权；落 state.json，跨浏览器保留。
 // 返回 false 表示账号不存在。
@@ -515,45 +575,18 @@ func (p *Pool) AuthByUID(uid string) *auth.Auth {
 	return nil
 }
 
-// AvailableUIDs 返回当前 healthy 且未占满在途名额的账号 UID 列表（按 UID 排序，稳定输出）。
+// AvailableUIDs 返回当前可用的账号 UID 列表（按 UID 排序，稳定输出）；候选按最高
+// 调用优先级层收窄（与选号硬语义一致）。
 // 供会话粘性路由（internal/session）做快路径命中校验 + 双段分配；无可用返回空切片。
 func (p *Pool) AvailableUIDs() []string {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	now := time.Now()
-	uids := make([]string, 0, len(p.byUID))
-	for uid, e := range p.byUID {
-		if !e.healthy(now) {
-			continue
-		}
-		if p.inFlightFull(e) {
-			continue
-		}
-		uids = append(uids, uid)
-	}
-	sort.Strings(uids)
-	return uids
+	return p.AvailableUIDsForModelRealm("", "")
 }
 
 // AvailableUIDsForModel 同 AvailableUIDs，但把健康口径换成 healthyForModel：
 // 在该模型上被 6004 限流的账号不列入，而在**其他模型**被限流的账号照常列入（模型豁免）。
 // 供会话粘性按模型分配与命中校验；model 为空时等价于 AvailableUIDs。
 func (p *Pool) AvailableUIDsForModel(model string) []string {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	now := time.Now()
-	uids := make([]string, 0, len(p.byUID))
-	for uid, e := range p.byUID {
-		if !e.healthyForModel(now, model) {
-			continue
-		}
-		if p.inFlightFull(e) {
-			continue
-		}
-		uids = append(uids, uid)
-	}
-	sort.Strings(uids)
-	return uids
+	return p.AvailableUIDsForModelRealm(model, "")
 }
 
 // CapacityForModel reports healthy accounts for model and across the pool.
@@ -803,10 +836,35 @@ func (p *Pool) modelFreeOf(e *entry, model string) bool {
 func (p *Pool) priorityOf(uid string) int  { return p.accountPriority[uid] }
 func (p *Pool) shareOf(uid string) float64 { return p.accountShare[uid] }
 
-// prioritizeLocked 按账号优先级收窄候选（issue #62）：取候选里最小的优先级值（>0），
-// 只留该层；无任何候选配置优先级时原样返回（零配置零影响）。调用方须持锁。
-// 收窄后候选必非空（best 来自某个候选本身）。
+// prioritizeLocked 按账号优先级收窄候选：先按面板可编辑 callPriority（-1..5，
+// 大 = 先调用）取候选里的最高层，再沿用 config account_priority（issue #62，取候选里
+// 最小正值层，仅作为同层内兼容回退）。两层都无收窄时原样返回（零配置零影响）。
+// 调用方须持锁。收窄后候选必非空（best 来自某个候选本身）。
 func (p *Pool) prioritizeLocked(cands []*entry) []*entry {
+	if len(cands) > 1 {
+		top := cands[0].callPriority
+		for _, e := range cands[1:] {
+			if e.callPriority > top {
+				top = e.callPriority
+			}
+		}
+		all := true
+		for _, e := range cands {
+			if e.callPriority != top {
+				all = false
+				break
+			}
+		}
+		if !all {
+			out := make([]*entry, 0, len(cands))
+			for _, e := range cands {
+				if e.callPriority == top {
+					out = append(out, e)
+				}
+			}
+			cands = out
+		}
+	}
 	best := 0
 	for _, e := range cands {
 		if pr := p.priorityOf(e.a.UID); pr > 0 && (best == 0 || pr < best) {
@@ -1011,7 +1069,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 原地扣减共享底层数组（数据竞争）。
 		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
 		Priority:             p.priorityOf(uid),
+		CallPriority:         e.callPriority,
 		Share:                p.shareOf(uid),
+		CreatedAt:            timeToUnixSeconds(e.createdAt),
 		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
 		SessionDeadFails:     e.sessionDeadFails,
 		RenewDead:            e.renewDead,

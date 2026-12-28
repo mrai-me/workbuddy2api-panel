@@ -8,14 +8,12 @@ import (
 	"io/fs"
 	"log"
 	"math"
-	"os"
-	"path/filepath"
 	"sort"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/cst"
-	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
+	"github.com/misakano7545/workbuddy2api-panel/internal/storage"
 )
 
 var flushInterval = 5 * time.Second
@@ -51,7 +49,7 @@ func (p *Pool) RestoreFromSnapshot() {
 	if store == nil || p.stateFp == "" {
 		return
 	}
-	localInfo, localErr := os.Stat(p.stateFp)
+	localInfo, localErr := storage.Stat(p.stateFp)
 	raw, ok := store.LoadState()
 	if !ok {
 		if localErr == nil {
@@ -128,7 +126,7 @@ func (p *Pool) Flush() {
 func (p *Pool) load() {
 	// safefile.Read：正文坏（掉电留全 0、被截断）时回退 state.json.bak，两边都坏
 	// 才放弃。文件不存在是首次启动，保持静默。
-	raw, err := safefile.Read(p.stateFp, nil)
+	raw, err := storage.ReadSafe(p.stateFp, nil)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("pool: state.json 不可用（%v），跳过本地状态恢复: %s", err, p.stateFp)
@@ -215,6 +213,8 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			paused:                   s.Paused,
 			group:                    s.Group,
 			remark:                   s.Remark,
+			callPriority:             clampCallPriority(s.CallPriority),
+			createdAt:                unixSecondsTime(s.CreatedAt),
 			ruleIDs:                  append([]string(nil), s.ModelRules...),
 			reason:                   s.Reason,
 			disabledAt:               s.DisabledAt,
@@ -351,12 +351,8 @@ func (p *Pool) saveLocked() bool {
 		p.notePersistFail(err)
 		return false
 	}
-	if dir := filepath.Dir(p.stateFp); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
-	}
-	// safefile：fsync 后 rename（掉电不会留下全 0 的 state.json），并把上一份
-	// 有效内容留成 .bak —— 读到坏文件时兜底，冷却/停牌状态不至于一次掉电全丢。
-	if err := safefile.WriteKeep(p.stateFp, raw, 0o600); err != nil {
+	// WriteKeep keeps the previous valid state in .bak for fallback.
+	if err := storage.WriteKeep(p.stateFp, raw, 0o600); err != nil {
 		p.notePersistFail(err)
 		return false
 	}
@@ -420,6 +416,22 @@ func (p *Pool) stateOverviewLocked() stateFile {
 	return sf
 }
 
+// timeToUnixSeconds 把创建时间转成状态文件里的 Unix 秒（零值 → 0，表示未知）。
+func timeToUnixSeconds(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+// unixSecondsTime 还原状态文件里的 Unix 秒（<=0 → 零值，由 upsert 首次入池时回填）。
+func unixSecondsTime(sec int64) time.Time {
+	if sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
 // stateOf 一个条目的持久化形态（落盘与快照镜像共用）。调用方持 p.mu。
 func stateOf(e *entry, now time.Time) stateAccount {
 	s := stateAccount{
@@ -430,6 +442,8 @@ func stateOf(e *entry, now time.Time) stateAccount {
 		Paused:                   e.paused,
 		Group:                    e.group,
 		Remark:                   e.remark,
+		CallPriority:             e.callPriority,
+		CreatedAt:                timeToUnixSeconds(e.createdAt),
 		SuccessCount:             e.successCount,
 		ErrTotal:                 e.errTotal,
 		LastSuccess:              e.lastSuccess,

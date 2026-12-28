@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,7 +17,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
-	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
+	"github.com/misakano7545/workbuddy2api-panel/internal/storage"
 )
 
 // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
@@ -56,6 +55,18 @@ type Auth struct {
 	wbSealed        map[string]bool
 	wbDoc           map[string]any
 	expiresAtMillis bool
+
+	// sourceModTime 解析时 auth 文件的修改时间（LoadDirReport 从 storage.Stat 填入）。
+	// 池层在旧 state.json 没有 created_at 时用它补初始创建时间；其他构造路径为零值。
+	sourceModTime time.Time
+}
+
+// SourceModTime 返回解析该凭证时 auth 文件的修改时间（未知时为零值）。
+func (a *Auth) SourceModTime() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	return a.sourceModTime
 }
 
 // Lock 供同进程内其他包（upstream.RefreshToken）在改写 Auth 字段期间加锁。
@@ -517,7 +528,7 @@ func (a *Auth) SaveAtomic() error {
 	}
 	// 落盘走 safefile：tmp fsync 后才 rename（掉电不会留下长度正确、内容全 0 的
 	// 凭证文件），并把上一份有效内容留成 <file>.bak —— LoadDir 读到坏文件时用它。
-	if err := safefile.WriteKeep(a.FilePath, raw, 0o600); err != nil {
+	if err := storage.WriteKeep(a.FilePath, raw, 0o600); err != nil {
 		// Docker bind-mount 权限问题的典型现场：容器内 app 用户（uid 10001）
 		// 对宿主机挂载目录无写权限。给出可操作指引而不是裸 syscall 错误。
 		msg := fmt.Sprintf("写入 %s 失败: %v", a.FilePath, err)
@@ -667,28 +678,50 @@ func LoadDir(dir string) ([]*Auth, error) {
 // 目录不存在视为空目录；其余读目录错误（挂载掉了、权限丢了）原样返回。filepath.Glob 会把
 // 这类 I/O 错误吞成「0 个文件」，热重载随后就把整个池删光，所以这里改用 os.ReadDir。
 func LoadDirReport(dir string) (LoadReport, error) {
-	entries, err := os.ReadDir(dir)
+	entries, err := storage.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return LoadReport{}, err
 	}
-	var files []string
+	type authFile struct {
+		path string
+		mod  time.Time
+		err  error
+	}
+	items := make([]authFile, 0, len(entries))
 	for _, e := range entries {
 		if ok, _ := filepath.Match("workbuddy*.json", e.Name()); ok && !e.IsDir() {
-			files = append(files, filepath.Join(dir, e.Name()))
+			items = append(items, authFile{path: filepath.Join(dir, e.Name())})
 		}
 	}
-	report := LoadReport{Files: len(files)}
+	report := LoadReport{Files: len(items)}
 	// 按 mtime 升序：同一个号的轮转备份并存时（客户端会写 <name>.<ts>.<pid>.<uuid>.info），
 	// 池里「后载入者胜出」才等于「最新凭证胜出」。不排序的话 glob 顺序（字典序）可能让
 	// 陈旧备份胜出——那账号在面板上表现为 token 失效。取不到 mtime 的文件排最前（先被覆盖）。
-	sort.SliceStable(files, func(i, j int) bool {
-		fi, erri := os.Stat(files[i])
-		fj, errj := os.Stat(files[j])
-		if erri != nil || errj != nil {
-			return erri != nil && errj == nil
+	// mtime 预先查一次再排序：PostgreSQL 下 Stat 是一次 SQL round-trip，放比较器里会变成
+	// O(N log N) 次查询。
+	for i := range items {
+		fi, err := storage.Stat(items[i].path)
+		if err != nil {
+			items[i].err = err
+			continue
 		}
-		return fi.ModTime().Before(fj.ModTime())
+		items[i].mod = fi.ModTime()
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		erri, errj := items[i].err != nil, items[j].err != nil
+		if erri || errj {
+			return erri && !errj
+		}
+		return items[i].mod.Before(items[j].mod)
 	})
+	files := make([]string, 0, len(items))
+	mods := make(map[string]time.Time, len(items))
+	for _, it := range items {
+		files = append(files, it.path)
+		if !it.mod.IsZero() {
+			mods[it.path] = it.mod
+		}
+	}
 	// seenUID 重复 UID 检测：同一个号的**个人版与企业版 uid 完全相同**（企业版只是
 	// type→ultimate + 多一个 enterpriseId，实测如此），两份凭证在池里只有一个槽位，
 	// 后载入者胜出。这里打 WARN 并点出两个文件与各自 enterpriseId——否则用户只看到
@@ -700,7 +733,7 @@ func LoadDirReport(dir string) (LoadReport, error) {
 		// 坏文件不再静默跳过：safefile.Read 在正文损坏时回退到 .bak（掉电留下的
 		// 全 0 文件因此还能救回账号），两边都坏才放弃，并且说清是哪个文件、坏在哪
 		// ——「账号凭空少了一个」比多打一行 ERROR 难查得多。
-		raw, err := safefile.Read(f, func(b []byte) bool {
+		raw, err := storage.ReadSafe(f, func(b []byte) bool {
 			_, perr := Parse(b)
 			return perr == nil
 		})
@@ -716,6 +749,9 @@ func LoadDirReport(dir string) (LoadReport, error) {
 			continue
 		}
 		a.FilePath = f
+		if mod, ok := mods[f]; ok {
+			a.sourceModTime = mod
+		}
 		if prev, ok := seenUID[a.UID]; ok {
 			log.Printf("WARN: uid %s 在 %s（enterpriseId=%q）与 %s（enterpriseId=%q）重复 —— "+
 				"同一账号的个人版/企业版 uid 相同，池里只保留后载入的一份；不用的那份删掉",

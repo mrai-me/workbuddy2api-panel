@@ -253,7 +253,10 @@ body {
 .qrow .prog { min-width: 0; font-variant-numeric: tabular-nums; color: var(--ink-2); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qrow .st { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .qrow .msg { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qgroup header button { flex: none; margin-left: auto; align-self: center; }
+  .qgroup header button { flex: none; margin-left: auto; align-self: center; }
+  .ck-hist { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 18px 6px; font-size: 12px; color: var(--ink-2); }
+  .ck-hist .lbl { color: var(--ink-3); }
+  .ck-date { display: inline-block; padding: 1px 7px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-soft); font: 10.5px/1.5 var(--mono); color: var(--ink-2); }
 @media (max-width: 640px) {
   .qrow { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name st" "code prog" "msg msg"; gap: 4px 12px; }
   .qrow .code { grid-area: code; }
@@ -318,6 +321,7 @@ button.xs, select.xs {
 }
 select.xs { width: auto; cursor: pointer; }
 button.icon, a.icon { padding: 7px 9px; min-width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; text-decoration: none; }
+#btnLang { font-size: 11px; font-weight: 700; letter-spacing: .02em; }
 input, select {
   font: inherit; color: var(--ink); background: var(--surface-2);
   border: 1px solid var(--line); border-radius: 8px; padding: 7px 11px; width: 100%;
@@ -521,6 +525,7 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .acc tbody tr.off .mark i { background: var(--bad); }
 .acc.md .mark { display: none; }
 .acc .c-acts { width: 1px; white-space: nowrap; }
+.acc .prio { width: 1px; white-space: nowrap; }
 /* 账号池多选列与选择条：只限账号池这张表——table.acc 还被模型规则 / 模型限制 / 代理表复用。
    .sel-bar 平时带 hidden，而 display:flex 会盖掉 UA 的 display:none，所以显式再关一次。 */
 #view-accounts .acc .sel { width: 30px; min-width: 30px; padding: 0 0 0 12px; text-align: center; }
@@ -1435,6 +1440,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       <li><a href="#taskscenter" data-view="taskscenter" title="任务中心">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/><path d="M5.5 8.2 7.2 9.9l3.3-3.6"/></svg>
         任务中心</a></li>
+      <li><a href="#checkin" data-view="checkin" title="每日签到">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10.5" rx="2"/><path d="M5.2 1.8v2.4M10.8 1.8v2.4M2.8 6.3h10.4M5.8 9.5l1.5 1.5 2.9-3.1"/></svg>
+        每日签到</a></li>
       <li class="nav-sec">模型与路由</li>
       <li><a href="#models" data-view="models" title="模型与档位">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="5" height="5" rx="1.2"/><rect x="9" y="2.5" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><path d="M9.5 11.5h4M11.5 9.5v4"/></svg>
@@ -1482,6 +1490,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
          target="_blank" rel="noopener noreferrer" title="GitHub 仓库" aria-label="GitHub 仓库">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.37.07.5-.16.5-.36v-1.27c-2.08.45-2.52-1-2.52-1-.34-.87-.83-1.1-.83-1.1-.68-.46.05-.45.05-.45.75.05 1.14.77 1.14.77.67 1.15 1.76.82 2.19.63.07-.49.26-.82.47-1.01-1.66-.19-3.4-.83-3.4-3.7 0-.82.29-1.49.77-2.01-.08-.19-.34-.95.07-1.98 0 0 .63-.2 2.05.77a7.1 7.1 0 0 1 3.74 0c1.42-.97 2.04-.77 2.04-.77.41 1.03.15 1.79.08 1.98.48.52.77 1.19.77 2.01 0 2.88-1.75 3.51-3.41 3.7.27.23.51.68.51 1.38v2.04c0 .2.13.44.51.36A7.5 7.5 0 0 0 8 .5z"/></svg>
       </a>
+      <button class="icon ghost" id="btnLang" title="Switch to English" aria-label="Switch language">EN</button>
       <button class="icon ghost" id="btnTheme" title="当前：跟随系统，点击切换（跟随系统 → 浅色 → 深色）" aria-label="切换主题">
         <svg id="icoTheme" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/></svg>
       </button>
@@ -1614,6 +1623,13 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <!-- 鉴权状态筛选（issue #338）：取值是服务端 auth_state 枚举，与 /healthz 的
                reauth_required 同一判据——「6 个待重登」得能一键筛出是哪 6 个。 -->
           <select id="accStateFilter" class="xs" aria-label="按鉴权状态筛选"><option value="">全部状态</option></select>
+          <!-- 账号池排序：默认按调用优先级（高→低）；名称 / 积分 / 创建时间可切，选择记在本机。 -->
+          <select id="accSort" class="xs" aria-label="账号排序">
+            <option value="priority">排序：优先级（高→低）</option>
+            <option value="name">排序：名称</option>
+            <option value="credits">排序：积分（高→低）</option>
+            <option value="created">排序：创建时间（新→旧）</option>
+          </select>
           <span id="accGroupActions" hidden>
             <button class="xs" type="button" data-gact="checkin">组内签到</button>
             <button class="xs" type="button" data-gact="pause">组内暂停选号</button>
@@ -1632,6 +1648,16 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
              与「组内批量」（按当前分组）不是一回事，文案各自写明。 -->
         <div id="accSelBar" class="sel-bar" hidden>
           <span id="accSelCnt" class="note">已选 0 个</span>
+          <select id="accSelPrio" class="xs" aria-label="批量设置的调用优先级">
+            <option value="-1">-1 最低</option>
+            <option value="0" selected>0 默认</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="5">5 最高</option>
+          </select>
+          <button class="xs" type="button" data-sact="priority" title="把勾选的账号统一设为选中的调用优先级">设置优先级</button>
           <button class="xs" type="button" data-sact="pause" title="把勾选的账号移出选号候选；签到 / 保活 / 余额刷新照常">暂停选号</button>
           <button class="xs" type="button" data-sact="resume" title="把勾选的账号放回选号候选">恢复选号</button>
           <button class="xs" type="button" data-sact="keep" title="把整池里其余账号全部暂停，只留勾选的号参与选号（会二次确认）">只留已选，其余暂停</button>
@@ -1642,7 +1668,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <thead><tr>
             <th class="mark" aria-hidden="true"></th>
             <th class="sel"><input type="checkbox" id="accSelAll" aria-label="全选当前视图"></th>
-            <th>账号</th><th>状态</th><th>积分</th>
+            <th>账号</th><th>状态</th><th>积分</th><th>优先级</th>
             <th>成功 / 失败</th><th>在途</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
           </tr></thead>
           <tbody id="accBody"></tbody>
@@ -1803,6 +1829,24 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         <div id="qcList"></div>
       </div>
 
+    </section>
+
+    <!-- 每日签到：独立页面，逐账号展示今日是否已签到、活动是否开启、累计积分与签到日期（只读，不触发签到）。 -->
+    <section class="view" id="view-checkin" hidden>
+      <div class="box">
+        <header>
+          <h3>每日签到 <span class="hint" id="checkinStatusSummary"></span></h3>
+          <span class="grow"></span>
+          <button class="xs primary" id="btnCheckinStatusAll" title="对今日未签到且活动开启的账号逐个签到（已签到/未开启/查询失败跳过），完成后自动刷新数据">全部签到</button>
+          <button class="xs" id="btnCheckinStatusReload" title="查询每个账号的签到活动状态与签到历史（只读，不发起签到）">立即刷新</button>
+        </header>
+        <div class="state" id="checkinStatusNote">读取每个账号今日是否已签到、活动是否开启、活动累计积分与已签到日期（只读，不发起签到）。</div>
+        <div class="tc-empty" id="checkinStatusEmpty" style="display:none">
+          <div class="t">还没有签到状态</div>
+          <div class="d">点「立即刷新」拉一次。</div>
+        </div>
+        <div id="checkinStatusList"></div>
+      </div>
     </section>
 
     <!-- 模型与档位 -->
@@ -3258,6 +3302,8 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
 </div>
 <!-- <<< modellimits-dlg -->
 <div id="pkTip" class="pk-tip" hidden></div>
+<script src="i18n-en.js"></script>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
