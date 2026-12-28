@@ -118,11 +118,23 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 	defer p.mu.RUnlock()
 	now := time.Now()
 	entries := p.stickyAvailableEntriesLocked(model, realm, now)
+	// 第二层（prefer_expiring）：新会话的粘性哈希也吃同一份 max(金额, 时间) 倍率。
+	// 候选集是本模型/realm 的可用优先级层账号，Rmax 必须在这份候选集内统一取。
+	layer2RMaxValue := 0.0
+	if p.preferExpiring && p.expiringWindow > 0 {
+		layer2RMaxValue = layer2RMaxOf(entries, now, p.expiringWindow)
+	}
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
 		slots := 1
 		if p.preferExpiring {
-			if u := p.expiringUrgency(e, now); u > 1 {
+			u := 1.0
+			if p.expiringWindow > 0 {
+				u = p.layer2Boost(e, now, layer2RMaxValue)
+			} else {
+				u = p.expiringUrgency(e, now)
+			}
+			if u > 1 {
 				slots = int(math.Round(u))
 			}
 		}

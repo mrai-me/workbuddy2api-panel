@@ -67,16 +67,17 @@ func TestCallPriorityStickyAvailableSets(t *testing.T) {
 // 高优先级层不可用后才轮到到期账号。
 func TestCallPriorityBeatsExpiringFirst(t *testing.T) {
 	withNoPickGap(t)
-	_, at, _, tomorrowAt := todayBucketsOrSkip(t)
+	now := expFirstNow(t)
 	p := New("")
 	for _, uid := range []string{"low", "high"} {
 		p.Add(&auth.Auth{UID: uid})
 	}
-	p.SetCreditsSnapshot("low", todaySnapshot(100, 50, at, 50, tomorrowAt))
-	p.SetCreditsSnapshot("high", todaySnapshot(1000, 0, time.Time{}, 1000, tomorrowAt))
+	p.SetCreditsSnapshot("low", expFirstSnapshot(100, expFirstBucket(now, 50, 0)))
+	p.SetCreditsSnapshot("high", expFirstSnapshot(1000))
 	p.SetCallPriority("low", -1)
 	p.SetCallPriority("high", 5)
-	p.SetExpiringTodayFirst(true)
+	p.SetExpiringFirst(true, 1)
+	p.SetExpiringFirstPolicy(0, false)
 	for i := range 5 {
 		if got := p.Pick(); got == nil || got.UID != "high" {
 			t.Fatalf("第 %d 次应走最高优先级 high（即使 low 今日到期），得到 %v", i+1, got)
