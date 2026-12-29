@@ -50,6 +50,10 @@ services:
       # config、账号、状态与日志全部存 PostgreSQL。
       # POSTGRES_PASSWORD 会拼进 URI，请只用字母、数字和 . _ ~ -。
       - "WB2A_POSTGRES_URI=postgres://${POSTGRES_USER:-wb2api}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-wb2api}?sslmode=disable"
+      # 对外监听必须配强 api_key（issue #458）：空 key 或样例占位符 test_key
+      # 叠加 0.0.0.0 监听会被拒绝启动。数据库为空时会自动生成随机 api_key；
+      # 迁移旧 config 或在 .env 里设 WB2A_API_KEY=<随机串> 可覆盖。
+      - WB2A_API_KEY=${WB2A_API_KEY:-}
     ports:
       - "7863:7863"
     # 默认不挂载本地数据卷：数据全在 PostgreSQL 的 pgdata 卷。
